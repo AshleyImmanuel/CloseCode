@@ -20,6 +20,7 @@ from closecode import __version__
 from closecode.adapters import AdapterRegistry
 from closecode.config import RuntimeConfig
 from closecode.db import Database
+from closecode.memory import MemoryService
 from closecode.optimizer import (
     QuotaRouter,
     ReTokenManager,
@@ -140,6 +141,20 @@ class OptimizeCompressRequest(BaseModel):
     kind: str = Field(default="prompt", pattern="^(prompt|log)$")
 
 
+class MemoryCreateRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    body: str = Field(min_length=1)
+    scope: str = Field(default="project", pattern="^(project|global)$")
+    kind: str = Field(default="note")
+    project_id: str | None = None
+    source_task_id: str | None = None
+
+
+class TaskDistillRequest(BaseModel):
+    summary: str | None = None
+    distill_skill: bool | None = None
+
+
 def _extract_hostname(host_header: str) -> str:
     raw = host_header.strip()
     if raw.startswith("["):
@@ -182,6 +197,7 @@ def create_app(
     adapter_registry = registry or AdapterRegistry(custom_file=custom_adapters if custom_adapters.exists() else None)
     quota_router = QuotaRouter(db=database, registry=adapter_registry)
     retoken_mgr = ReTokenManager()
+    memory_service = MemoryService(db=database, data_dir=config.data_dir)
     manager = session_manager or SessionManager(
         db=database,
         registry=adapter_registry,
@@ -189,7 +205,7 @@ def create_app(
     )
     if manager.on_rate_limit is None:
         manager.on_rate_limit = lambda adapter_name: quota_router.mark_cooldown(adapter_name, seconds=300)
-    workflow = WorkflowEngine(db=database, event_sink=manager.emit_event)
+    workflow = WorkflowEngine(db=database, event_sink=manager.emit_event, memory_service=memory_service)
     ledger = UsageLedgerService(db=database, event_sink=manager.emit_event)
 
     @asynccontextmanager
@@ -212,6 +228,7 @@ def create_app(
     app.state.ledger = ledger
     app.state.quota_router = quota_router
     app.state.retoken = retoken_mgr
+    app.state.memory = memory_service
 
     @app.middleware("http")
     async def loopback_guard(request: Request, call_next: Any) -> Any:
@@ -591,6 +608,67 @@ def create_app(
             }
         stats = caveman_compress(body.text)
         return asdict(stats)
+
+    # --- Milestone 4: Portfolio Rollup, Hermes 2-Tier Memory, Skills & Checkpoints ---
+
+    @app.get("/api/portfolio", dependencies=[Depends(require_bearer)])
+    def portfolio() -> list[dict[str, Any]]:
+        return database.portfolio_rollup()
+
+    @app.get("/api/memory", dependencies=[Depends(require_bearer)])
+    def search_memory(
+        query: str = "",
+        scope: str | None = None,
+        project_id: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        return database.search_memory(query=query, scope=scope, project_id=project_id, limit=min(max(limit, 1), 100))
+
+    @app.post("/api/memory", dependencies=[Depends(require_bearer)], status_code=status.HTTP_201_CREATED)
+    def add_memory(body: MemoryCreateRequest) -> dict[str, Any]:
+        try:
+            entry = memory_service.save_memory(
+                title=body.title,
+                body=body.body,
+                scope=body.scope,
+                kind=body.kind,
+                project_id=body.project_id,
+                source_task_id=body.source_task_id,
+            )
+            manager.emit_event({"type": "memory_saved", "entry": entry})
+            return entry
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/skills", dependencies=[Depends(require_bearer)])
+    def search_skills(query: str = "", limit: int = 20) -> list[dict[str, Any]]:
+        return database.search_skills(query=query, limit=min(max(limit, 1), 100))
+
+    @app.post("/api/tasks/{task_id}/distill", dependencies=[Depends(require_bearer)])
+    def distill_task(task_id: str, body: TaskDistillRequest | None = None) -> dict[str, Any]:
+        try:
+            res = memory_service.distill_task(
+                task_id=task_id,
+                summary=body.summary if body else None,
+                distill_skill=body.distill_skill if body else None,
+            )
+            manager.emit_event({"type": "task_distilled", "task_id": task_id})
+            return res
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/checkpoints/save", dependencies=[Depends(require_bearer)])
+    def save_checkpoint() -> dict[str, Any]:
+        snap = memory_service.save_checkpoint()
+        database.append_audit(actor="user", event_type="checkpoint_saved", detail={"saved_at": snap["saved_at"]})
+        return snap
+
+    @app.get("/api/checkpoints/latest", dependencies=[Depends(require_bearer)])
+    def latest_checkpoint() -> dict[str, Any]:
+        snap = memory_service.load_latest_checkpoint()
+        if snap is None:
+            raise HTTPException(status_code=404, detail="No checkpoint saved yet")
+        return snap
 
     @app.websocket("/ws/events")
     async def ws_events(websocket: WebSocket) -> None:

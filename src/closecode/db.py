@@ -840,3 +840,184 @@ class Database:
                 "by_agent": [dict(r) for r in by_agent],
                 "by_project": [dict(r) for r in by_project],
             }
+
+    # --- Hermes 2-Tier Memory & Distilled Skills (FTS5) ---
+
+    @staticmethod
+    def _build_fts_query(raw: str) -> str:
+        tokens = ["".join(ch for ch in tok if ch.isalnum() or ch == "_") for tok in raw.split()]
+        terms = [f'"{t}"*' for t in tokens if t]
+        return " OR ".join(terms)
+
+    def add_memory_entry(
+        self,
+        scope: str,
+        kind: str,
+        title: str,
+        body_compressed: str,
+        project_id: str | None = None,
+        source_task_id: str | None = None,
+    ) -> dict[str, Any]:
+        entry_id = f"mem_{uuid.uuid4().hex[:10]}"
+        now = _utc_now()
+        safe_title = redact_secrets(title)
+        safe_body = redact_secrets(body_compressed)
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO memory_entries (id, scope, project_id, kind, title, body_compressed, source_task_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (entry_id, scope, project_id, kind, safe_title, safe_body, source_task_id, now),
+            )
+            conn.execute(
+                "INSERT INTO memory_fts (entry_id, title, body_compressed) VALUES (?, ?, ?)",
+                (entry_id, safe_title, safe_body),
+            )
+            row = conn.execute("SELECT * FROM memory_entries WHERE id = ?", (entry_id,)).fetchone()
+            return dict(row)
+
+    def search_memory(
+        self,
+        query: str = "",
+        scope: str | None = None,
+        project_id: str | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            fts_query = self._build_fts_query(query)
+            clauses: list[str] = []
+            params: list[Any] = []
+            if scope:
+                clauses.append("m.scope = ?")
+                params.append(scope)
+            if project_id:
+                clauses.append("(m.project_id = ? OR m.scope = 'global')")
+                params.append(project_id)
+
+            if fts_query:
+                clauses.append("memory_fts MATCH ?")
+                params.append(fts_query)
+                where = "WHERE " + " AND ".join(clauses)
+                params.append(limit)
+                rows = self._conn.execute(
+                    f"""
+                    SELECT m.* FROM memory_entries m
+                    JOIN memory_fts ON memory_fts.entry_id = m.id
+                    {where}
+                    ORDER BY bm25(memory_fts), m.created_at DESC
+                    LIMIT ?
+                    """,
+                    tuple(params),
+                ).fetchall()
+            else:
+                where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+                params.append(limit)
+                rows = self._conn.execute(
+                    f"SELECT m.* FROM memory_entries m {where} ORDER BY m.created_at DESC LIMIT ?",
+                    tuple(params),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def upsert_skill(
+        self,
+        slug: str,
+        title: str,
+        body_compressed: str,
+        file_path: str,
+    ) -> dict[str, Any]:
+        now = _utc_now()
+        safe_title = redact_secrets(title)
+        safe_body = redact_secrets(body_compressed)
+        with self.transaction() as conn:
+            existing = conn.execute("SELECT * FROM skills WHERE slug = ?", (slug,)).fetchone()
+            if existing:
+                skill_id = existing["id"]
+                conn.execute(
+                    """
+                    UPDATE skills
+                    SET title = ?, body_compressed = ?, file_path = ?, verified_count = verified_count + 1, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (safe_title, safe_body, file_path, now, skill_id),
+                )
+                conn.execute("DELETE FROM skills_fts WHERE skill_id = ?", (skill_id,))
+            else:
+                skill_id = f"skl_{uuid.uuid4().hex[:10]}"
+                conn.execute(
+                    """
+                    INSERT INTO skills (id, slug, title, body_compressed, file_path, verified_count, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 1, ?)
+                    """,
+                    (skill_id, slug, safe_title, safe_body, file_path, now),
+                )
+            conn.execute(
+                "INSERT INTO skills_fts (skill_id, title, body_compressed) VALUES (?, ?, ?)",
+                (skill_id, safe_title, safe_body),
+            )
+            row = conn.execute("SELECT * FROM skills WHERE id = ?", (skill_id,)).fetchone()
+            return dict(row)
+
+    def search_skills(self, query: str = "", limit: int = 10) -> list[dict[str, Any]]:
+        with self._lock:
+            fts_query = self._build_fts_query(query)
+            if fts_query:
+                rows = self._conn.execute(
+                    """
+                    SELECT s.* FROM skills s
+                    JOIN skills_fts ON skills_fts.skill_id = s.id
+                    WHERE skills_fts MATCH ?
+                    ORDER BY bm25(skills_fts), s.verified_count DESC
+                    LIMIT ?
+                    """,
+                    (fts_query, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM skills ORDER BY verified_count DESC, updated_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def portfolio_rollup(self) -> list[dict[str, Any]]:
+        """Return multi-project ERP summary across all registered projects."""
+        with self._lock:
+            projects = self.list_projects()
+            rollup: list[dict[str, Any]] = []
+            for proj in projects:
+                pid = proj["id"]
+                sessions = self._conn.execute(
+                    "SELECT status, COUNT(*) AS cnt FROM sessions WHERE project_id = ? GROUP BY status",
+                    (pid,),
+                ).fetchall()
+                sess_counts = {r["status"]: r["cnt"] for r in sessions}
+                tasks = self._conn.execute(
+                    "SELECT status, COUNT(*) AS cnt FROM tasks WHERE project_id = ? GROUP BY status",
+                    (pid,),
+                ).fetchall()
+                task_counts = {r["status"]: r["cnt"] for r in tasks}
+                usage = self._conn.execute(
+                    """
+                    SELECT
+                        COALESCE(SUM(turns), 0) AS turns,
+                        COALESCE(SUM(est_input_tokens), 0) AS est_input_tokens,
+                        COALESCE(SUM(saved_tokens), 0) AS saved_tokens
+                    FROM usage_ledger WHERE project_id = ?
+                    """,
+                    (pid,),
+                ).fetchone()
+                mem_count = self._conn.execute(
+                    "SELECT COUNT(*) FROM memory_entries WHERE project_id = ?",
+                    (pid,),
+                ).fetchone()[0]
+                rollup.append(
+                    {
+                        "project": proj,
+                        "active_sessions": sess_counts.get("working", 0) + sess_counts.get("waiting_approval", 0),
+                        "session_counts": sess_counts,
+                        "task_counts": task_counts,
+                        "usage": dict(usage) if usage else {"turns": 0, "est_input_tokens": 0, "saved_tokens": 0},
+                        "memory_count": int(mem_count),
+                    }
+                )
+            return rollup

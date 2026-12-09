@@ -85,6 +85,31 @@ interface LedgerSummary {
   }>;
 }
 
+interface PortfolioEntry {
+  project: Project;
+  active_sessions: number;
+  task_counts: Record<string, number>;
+  usage: { turns: number; est_input_tokens: number; saved_tokens: number };
+  memory_count: number;
+}
+
+interface MemoryEntry {
+  id: string;
+  scope: string;
+  kind: string;
+  title: string;
+  body_compressed: string;
+  created_at: string;
+}
+
+interface SkillEntry {
+  id: string;
+  slug: string;
+  title: string;
+  body_compressed: string;
+  verified_count: number;
+}
+
 const KANBAN_COLUMNS = [
   "backlog",
   "ready",
@@ -110,13 +135,21 @@ function resolveToken(): string {
 
 export function App() {
   const [token, setToken] = useState<string>(() => resolveToken());
-  const [view, setView] = useState<"terminals" | "kanban" | "bus" | "ledger">("terminals");
+  const [view, setView] = useState<"terminals" | "kanban" | "bus" | "ledger" | "portfolio" | "memory">("terminals");
   const [projects, setProjects] = useState<Project[]>([]);
   const [adapters, setAdapters] = useState<AdapterInfo[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [messages, setMessages] = useState<BusMessage[]>([]);
   const [ledger, setLedger] = useState<LedgerSummary | null>(null);
+  const [portfolio, setPortfolio] = useState<PortfolioEntry[]>([]);
+  const [memories, setMemories] = useState<MemoryEntry[]>([]);
+  const [skills, setSkills] = useState<SkillEntry[]>([]);
+  const [memQuery, setMemQuery] = useState<string>("");
+  const [memTitle, setMemTitle] = useState<string>("");
+  const [memBody, setMemBody] = useState<string>("");
+  const [memScope, setMemScope] = useState<"project" | "global">("project");
+  const [checkpointStatus, setCheckpointStatus] = useState<string>("");
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
   const [newProjPath, setNewProjPath] = useState<string>("");
@@ -158,7 +191,8 @@ export function App() {
     if (!token) return;
     try {
       const projQ = selectedProjectId ? `?project_id=${encodeURIComponent(selectedProjectId)}` : "";
-      const [p, a, s, ap, t, m, l] = await Promise.all([
+      const memQ = memQuery.trim() ? `?query=${encodeURIComponent(memQuery.trim())}` : "";
+      const [p, a, s, ap, t, m, l, pf, mems, skls] = await Promise.all([
         api<Project[]>("/api/projects"),
         api<AdapterInfo[]>("/api/adapters"),
         api<Session[]>("/api/sessions"),
@@ -166,6 +200,9 @@ export function App() {
         api<TaskItem[]>(`/api/tasks${projQ}`),
         api<BusMessage[]>(`/api/messages${projQ}`),
         api<LedgerSummary>(`/api/ledger/summary${projQ}`),
+        api<PortfolioEntry[]>("/api/portfolio"),
+        api<MemoryEntry[]>(`/api/memory${memQ}`),
+        api<SkillEntry[]>(`/api/skills${memQ}`),
       ]);
       setProjects(p);
       setAdapters(a);
@@ -174,6 +211,9 @@ export function App() {
       setTasks(t);
       setMessages(m);
       setLedger(l);
+      setPortfolio(pf);
+      setMemories(mems);
+      setSkills(skls);
       if (p.length > 0 && !selectedProjectId) {
         setSelectedProjectId(p[0].id);
       }
@@ -357,6 +397,32 @@ export function App() {
     setOptOutput(`[saved ~${res.saved_tokens} tokens]\n${res.compressed}`);
   }
 
+  async function handleSaveMemory() {
+    if (!memTitle.trim() || !memBody.trim()) return;
+    await api("/api/memory", {
+      method: "POST",
+      body: JSON.stringify({
+        title: memTitle.trim(),
+        body: memBody.trim(),
+        scope: memScope,
+        project_id: memScope === "project" ? selectedProjectId : null,
+      }),
+    });
+    setMemTitle("");
+    setMemBody("");
+    await refresh();
+  }
+
+  async function handleDistillTask(taskId: string) {
+    await api(`/api/tasks/${taskId}/distill`, { method: "POST", body: JSON.stringify({}) });
+    await refresh();
+  }
+
+  async function handleSaveCheckpoint() {
+    const res = await api<{ saved_at: string }>("/api/checkpoints/save", { method: "POST", body: JSON.stringify({}) });
+    setCheckpointStatus(`Saved checkpoint at ${res.saved_at}`);
+  }
+
   if (!token) {
     return (
       <div style={{ padding: 32, maxWidth: 460, margin: "80px auto" }}>
@@ -402,6 +468,12 @@ export function App() {
           </button>
           <button className={`tab-btn ${view === "ledger" ? "active" : ""}`} onClick={() => setView("ledger")}>
             Token Ledger ({ledger?.totals.saved_tokens ?? 0} saved)
+          </button>
+          <button className={`tab-btn ${view === "portfolio" ? "active" : ""}`} onClick={() => setView("portfolio")}>
+            Portfolio ({portfolio.length})
+          </button>
+          <button className={`tab-btn ${view === "memory" ? "active" : ""}`} onClick={() => setView("memory")}>
+            Memory & Skills ({memories.length + skills.length})
           </button>
         </div>
 
@@ -584,6 +656,9 @@ export function App() {
                               <button className="danger" onClick={() => void handleCritiqueVerdict(t, "request_changes")}>Fix</button>
                             </>
                           )}
+                          {t.status === "done" && (
+                            <button className="ghost" onClick={() => void handleDistillTask(t.id)}>Distill Skill</button>
+                          )}
                           <button className="ghost" onClick={() => void handleHeartbeat(t.id)}>Wake</button>
                         </div>
                       </div>
@@ -684,6 +759,71 @@ export function App() {
               <button className="ghost" onClick={() => void handleCompressTest("log")}>Compact Log</button>
             </div>
             {optOutput && <div className="diff-box">{optOutput}</div>}
+          </>
+        )}
+
+        {view === "portfolio" && (
+          <>
+            <div className="toolbar">
+              <button className="primary" onClick={() => void handleSaveCheckpoint()}>Save Crash Checkpoint</button>
+              {checkpointStatus && <span style={{ fontSize: 12, color: "var(--good)" }}>{checkpointStatus}</span>}
+            </div>
+            <div className="kpi-grid">
+              {portfolio.map((entry) => (
+                <div key={entry.project.id} className="kpi-card">
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <strong>{entry.project.name}</strong>
+                    <span className="badge">{entry.active_sessions} active</span>
+                  </div>
+                  <div style={{ fontSize: 11, color: "var(--muted)", margin: "6px 0" }}>
+                    {entry.project.root_path}
+                  </div>
+                  <div style={{ fontSize: 12 }}>
+                    Tasks: {JSON.stringify(entry.task_counts)}
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4 }}>
+                    Turns: {entry.usage.turns} · Saved: {entry.usage.saved_tokens} · Memories: {entry.memory_count}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
+
+        {view === "memory" && (
+          <>
+            <div className="toolbar">
+              <input
+                style={{ flex: 1 }}
+                placeholder="Search FTS5 memory and distilled skills..."
+                value={memQuery}
+                onChange={(e) => setMemQuery(e.target.value)}
+              />
+              <button className="primary" onClick={() => void refresh()}>Search</button>
+            </div>
+            <div className="toolbar">
+              <select value={memScope} onChange={(e) => setMemScope(e.target.value as "project" | "global")}>
+                <option value="project">project</option>
+                <option value="global">global</option>
+              </select>
+              <input style={{ width: 200 }} placeholder="Memory title..." value={memTitle} onChange={(e) => setMemTitle(e.target.value)} />
+              <input style={{ flex: 1 }} placeholder="Decision, root cause, or convention..." value={memBody} onChange={(e) => setMemBody(e.target.value)} />
+              <button className="ghost" onClick={() => void handleSaveMemory()}>Save Memory</button>
+            </div>
+            <div className="bus-feed">
+              {skills.map((s) => (
+                <div key={s.id} className="bus-msg">
+                  <div style={{ fontSize: 11, color: "var(--accent)" }}>[SKILL v{s.verified_count}] {s.title} ({s.slug}.md)</div>
+                  <div style={{ marginTop: 4 }}>{s.body_compressed}</div>
+                </div>
+              ))}
+              {memories.map((m) => (
+                <div key={m.id} className="bus-msg">
+                  <div style={{ fontSize: 11, color: "var(--muted)" }}>[{m.scope}/{m.kind}] <strong>{m.title}</strong> · {m.created_at}</div>
+                  <div style={{ marginTop: 4 }}>{m.body_compressed}</div>
+                </div>
+              ))}
+            </div>
           </>
         )}
       </main>

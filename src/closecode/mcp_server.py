@@ -10,12 +10,14 @@ from mcp.server.mcpserver import MCPServer
 
 from closecode.config import default_data_dir
 from closecode.db import Database
+from closecode.memory import MemoryService
 from closecode.workflow import WorkflowEngine
 
 
-def create_mcp_server(db: Database) -> MCPServer:
+def create_mcp_server(db: Database, data_dir: Path | None = None) -> MCPServer:
     """Create a CloseCode MCPServer backed by the local SQLite database."""
-    engine = WorkflowEngine(db=db)
+    mem = MemoryService(db=db, data_dir=data_dir or db.db_path.parent)
+    engine = WorkflowEngine(db=db, memory_service=mem)
     mcp = MCPServer(
         name="closecode",
         instructions="Coordinate multi-CLI tasks, peer critiques, and @mention messages locally.",
@@ -83,6 +85,33 @@ def create_mcp_server(db: Database) -> MCPServer:
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         return db.list_messages(project_id=project_id, task_id=task_id, to_agent=to_agent, limit=limit)
+
+    @mcp.tool(description="Search persistent project/global FTS5 memory and distilled skills.")
+    def closecode_search_memory(
+        query: str,
+        scope: str | None = None,
+        project_id: str | None = None,
+        limit: int = 5,
+    ) -> dict[str, list[dict[str, Any]]]:
+        return mem.recall(query=query, project_id=project_id, scope=scope, limit=limit)
+
+    @mcp.tool(description="Save a compressed decision or lesson into persistent SQLite+FTS5 memory.")
+    def closecode_save_memory(
+        title: str,
+        body: str,
+        scope: str = "project",
+        kind: str = "note",
+        project_id: str | None = None,
+        task_id: str | None = None,
+    ) -> dict[str, Any]:
+        return mem.save_memory(
+            title=title,
+            body=body,
+            scope=scope,
+            kind=kind,
+            project_id=project_id,
+            source_task_id=task_id,
+        )
 
     return mcp
 

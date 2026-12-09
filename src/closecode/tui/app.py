@@ -75,9 +75,17 @@ class CloseCodeTui(App[None]):
     #pty-input {
         width: 1fr;
     }
-    #diff-log, #audit-log, #bus-log, #ledger-log {
+    #diff-log, #audit-log, #bus-log, #ledger-log, #portfolio-log {
         height: 1fr;
         border: solid $surface-lighten-1;
+    }
+    #mem-search-row {
+        height: 3;
+        margin-bottom: 1;
+    }
+    #mem-query-input {
+        width: 1fr;
+        margin-right: 1;
     }
     #tasks-list {
         height: 1fr;
@@ -177,6 +185,12 @@ class CloseCodeTui(App[None]):
                         with Horizontal(id="ledger-actions"):
                             yield Button("Clear Selected Adapter Cooldown", id="btn-clear-cooldown", variant="warning")
                         yield RichLog(id="ledger-log", highlight=False, markup=False)
+                    with TabPane("Portfolio & Memory", id="tab-portfolio"):
+                        with Horizontal(id="mem-search-row"):
+                            yield Input(placeholder="Search FTS5 memory & distilled skills...", id="mem-query-input")
+                            yield Button("Search", id="btn-mem-search", variant="primary")
+                            yield Button("Save Checkpoint", id="btn-checkpoint-save", variant="success")
+                        yield RichLog(id="portfolio-log", highlight=False, markup=False, wrap=True)
                     with TabPane("Approvals & Audit", id="tab-approvals"):
                         yield Static("No pending approvals", id="approval-banner")
                         with Horizontal(id="approval-actions"):
@@ -214,6 +228,9 @@ class CloseCodeTui(App[None]):
             self.tasks = await self._api("GET", f"/api/tasks{task_q}")
             self.messages = await self._api("GET", f"/api/messages{task_q}")
             ledger_summary = await self._api("GET", f"/api/ledger/summary{task_q}")
+            portfolio = await self._api("GET", "/api/portfolio")
+            memories = await self._api("GET", "/api/memory?limit=10")
+            skills = await self._api("GET", "/api/skills?limit=10")
 
             adapter_opts = [
                 (f"{a['name']} ({'ok' if a['available'] else 'missing'})", a["name"])
@@ -280,6 +297,20 @@ class CloseCodeTui(App[None]):
                 ledger_log.write(
                     f"[usage] {row['agent_id']}: turns={row['turns']} in={row['est_input_tokens']} saved={row['saved_tokens']}"
                 )
+
+            port_log = self.query_one("#portfolio-log", RichLog)
+            port_log.clear()
+            for item in portfolio:
+                p = item["project"]
+                u = item["usage"]
+                port_log.write(
+                    f"[project] {p['name']} | active={item['active_sessions']} | tasks={item['task_counts']} | "
+                    f"turns={u['turns']} saved={u['saved_tokens']} | memories={item['memory_count']}"
+                )
+            for s in skills:
+                port_log.write(f"[skill v{s['verified_count']}] {s['title']}: {s['body_compressed'][:160]}")
+            for m in memories:
+                port_log.write(f"[mem:{m['scope']}/{m['kind']}] {m['title']}: {m['body_compressed'][:160]}")
 
     async def _listen_events(self) -> None:
         ws_url = f"{self.ws_base}/ws/events?token={self.token}"
@@ -374,6 +405,10 @@ class CloseCodeTui(App[None]):
             await self._post_bus_message()
         elif btn == "btn-clear-cooldown":
             await self._clear_selected_cooldown()
+        elif btn == "btn-mem-search":
+            await self._search_memory()
+        elif btn == "btn-checkpoint-save":
+            await self._save_checkpoint()
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "pty-input":
@@ -382,6 +417,8 @@ class CloseCodeTui(App[None]):
             await self._create_task()
         elif event.input.id == "bus-body-input":
             await self._post_bus_message()
+        elif event.input.id == "mem-query-input":
+            await self._search_memory()
 
     async def _spawn_selected(self) -> None:
         if not self.selected_project_id:
@@ -528,3 +565,20 @@ class CloseCodeTui(App[None]):
         with contextlib.suppress(Exception):
             await self._api("POST", "/api/quota/clear", {"adapter_type": adapter})
             await self.action_refresh_all()
+
+    async def _search_memory(self) -> None:
+        q = self.query_one("#mem-query-input", Input).value.strip()
+        port_log = self.query_one("#portfolio-log", RichLog)
+        port_log.clear()
+        with contextlib.suppress(Exception):
+            mems = await self._api("GET", f"/api/memory?query={q}&limit=15")
+            skls = await self._api("GET", f"/api/skills?query={q}&limit=15")
+            for s in skls:
+                port_log.write(f"[skill v{s['verified_count']}] {s['title']}: {s['body_compressed']}")
+            for m in mems:
+                port_log.write(f"[mem:{m['scope']}/{m['kind']}] {m['title']}: {m['body_compressed']}")
+
+    async def _save_checkpoint(self) -> None:
+        with contextlib.suppress(Exception):
+            snap = await self._api("POST", "/api/checkpoints/save", {})
+            self.query_one("#portfolio-log", RichLog).write(f"[checkpoint saved] {snap['saved_at']}")

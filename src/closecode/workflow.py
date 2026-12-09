@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from closecode.db import Database
 from closecode.optimizer.caveman import CompressionStats, caveman_compress
+
+if TYPE_CHECKING:
+    from closecode.memory import MemoryService
 
 
 @dataclass(slots=True)
@@ -25,10 +28,12 @@ class WorkflowEngine:
         db: Database,
         concurrency: ConcurrencyConfig | None = None,
         event_sink: Callable[[dict[str, Any]], None] | None = None,
+        memory_service: "MemoryService | None" = None,
     ) -> None:
         self.db = db
         self.concurrency = concurrency or ConcurrencyConfig()
         self._event_sink = event_sink
+        self.memory_service = memory_service
 
     def _emit(self, event: dict[str, Any]) -> None:
         if self._event_sink is not None:
@@ -275,9 +280,15 @@ class WorkflowEngine:
             lines.append("Recent @mentions:")
             for m in mentions:
                 lines.append(f"- {m['from_agent']} ({m['kind']}): {m['body']}")
+        if self.memory_service is not None and focus_task:
+            recalled = self.memory_service.recall(focus_task["title"], project_id=project_id, limit=2)
+            for mem in recalled["memories"]:
+                lines.append(f"[Memory] {mem['title']}: {mem['body_compressed'][:180]}")
+            for skl in recalled["skills"]:
+                lines.append(f"[Skill] {skl['title']}: {skl['body_compressed'][:180]}")
         lines.append(
             "Use CloseCode MCP tools (closecode_read_board, closecode_claim_task, "
-            "closecode_request_critique, closecode_submit_critique, closecode_post_message) to coordinate."
+            "closecode_request_critique, closecode_submit_critique, closecode_post_message, closecode_search_memory) to coordinate."
         )
         raw = "\n".join(lines)
         stats = caveman_compress(raw)
