@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from closecode.db import Database
+from closecode.optimizer.caveman import CompressionStats, caveman_compress
 
 
 @dataclass(slots=True)
@@ -233,13 +234,14 @@ class WorkflowEngine:
             return False, f"Per-CLI cap reached for {adapter_type} ({len(adapter_active)}/{self.concurrency.max_per_adapter})"
         return True, "ok"
 
-    def build_heartbeat_brief(
+    def build_heartbeat_payload(
         self,
         project_id: str,
         agent_role: str,
         task_id: str | None = None,
-    ) -> str:
-        """Build a compact Paperclip-style heartbeat prompt for an agent wakeup."""
+        compress: bool = True,
+    ) -> tuple[str, CompressionStats]:
+        """Build a Paperclip-style heartbeat brief and optionally apply Caveman compression."""
         project = self.db.get_project(project_id)
         if project is None:
             raise KeyError(f"Unknown project: {project_id}")
@@ -277,4 +279,22 @@ class WorkflowEngine:
             "Use CloseCode MCP tools (closecode_read_board, closecode_claim_task, "
             "closecode_request_critique, closecode_submit_critique, closecode_post_message) to coordinate."
         )
-        return "\n".join(lines)
+        raw = "\n".join(lines)
+        stats = caveman_compress(raw)
+        return (stats.compressed if compress else raw), stats
+
+    def build_heartbeat_brief(
+        self,
+        project_id: str,
+        agent_role: str,
+        task_id: str | None = None,
+        compress: bool = True,
+    ) -> str:
+        """Build a compact Paperclip-style heartbeat prompt for an agent wakeup."""
+        brief, _ = self.build_heartbeat_payload(
+            project_id=project_id,
+            agent_role=agent_role,
+            task_id=task_id,
+            compress=compress,
+        )
+        return brief

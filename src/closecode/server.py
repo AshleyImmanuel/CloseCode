@@ -20,6 +20,13 @@ from closecode import __version__
 from closecode.adapters import AdapterRegistry
 from closecode.config import RuntimeConfig
 from closecode.db import Database
+from closecode.optimizer import (
+    QuotaRouter,
+    ReTokenManager,
+    UsageLedgerService,
+    caveman_compress,
+    compact_command_output,
+)
 from closecode.policy import GovernancePolicy
 from closecode.session_manager import SessionManager
 from closecode.workflow import WorkflowEngine
@@ -41,6 +48,7 @@ class SessionSpawnRequest(BaseModel):
     extra_args: list[str] = Field(default_factory=list)
     rows: int = Field(default=30, ge=5, le=200)
     cols: int = Field(default=120, ge=20, le=500)
+    auto_fallback: bool = False
 
 
 class SessionInputRequest(BaseModel):
@@ -107,6 +115,31 @@ class HeartbeatTriggerRequest(BaseModel):
     session_id: str | None = None
 
 
+class UsageRecordRequest(BaseModel):
+    project_id: str
+    agent_id: str = Field(min_length=1)
+    task_id: str | None = None
+    turns: int = Field(default=1, ge=1, le=50)
+    duration_ms: int = Field(default=0, ge=0)
+    est_input_tokens: int = Field(default=0, ge=0)
+    est_output_tokens: int = Field(default=0, ge=0)
+    saved_tokens: int = Field(default=0, ge=0)
+
+
+class QuotaCooldownRequest(BaseModel):
+    adapter_type: str = Field(min_length=1)
+    seconds: int = Field(default=300, ge=1, le=86400)
+
+
+class QuotaClearRequest(BaseModel):
+    adapter_type: str = Field(min_length=1)
+
+
+class OptimizeCompressRequest(BaseModel):
+    text: str = Field(min_length=1)
+    kind: str = Field(default="prompt", pattern="^(prompt|log)$")
+
+
 def _extract_hostname(host_header: str) -> str:
     raw = host_header.strip()
     if raw.startswith("["):
@@ -147,8 +180,17 @@ def create_app(
     database = db or Database(config.db_path)
     custom_adapters = config.data_dir / "adapters.yaml"
     adapter_registry = registry or AdapterRegistry(custom_file=custom_adapters if custom_adapters.exists() else None)
-    manager = session_manager or SessionManager(db=database, registry=adapter_registry)
+    quota_router = QuotaRouter(db=database, registry=adapter_registry)
+    retoken_mgr = ReTokenManager()
+    manager = session_manager or SessionManager(
+        db=database,
+        registry=adapter_registry,
+        on_rate_limit=lambda adapter_name: quota_router.mark_cooldown(adapter_name, seconds=300),
+    )
+    if manager.on_rate_limit is None:
+        manager.on_rate_limit = lambda adapter_name: quota_router.mark_cooldown(adapter_name, seconds=300)
     workflow = WorkflowEngine(db=database, event_sink=manager.emit_event)
+    ledger = UsageLedgerService(db=database, event_sink=manager.emit_event)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -156,6 +198,7 @@ def create_app(
         try:
             yield
         finally:
+            retoken_mgr.stop()
             manager.stop_all()
             if owns_db:
                 database.close()
@@ -166,6 +209,9 @@ def create_app(
     app.state.registry = adapter_registry
     app.state.manager = manager
     app.state.workflow = workflow
+    app.state.ledger = ledger
+    app.state.quota_router = quota_router
+    app.state.retoken = retoken_mgr
 
     @app.middleware("http")
     async def loopback_guard(request: Request, call_next: Any) -> Any:
@@ -239,13 +285,19 @@ def create_app(
 
     @app.post("/api/sessions", dependencies=[Depends(require_bearer)], status_code=status.HTTP_201_CREATED)
     def spawn_session(body: SessionSpawnRequest) -> dict[str, Any]:
-        allowed, reason = workflow.can_schedule(body.adapter)
+        selected_adapter = body.adapter
+        if body.auto_fallback:
+            picked, reason = quota_router.pick_adapter(body.adapter)
+            if picked is None:
+                raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=f"No healthy adapter: {reason}")
+            selected_adapter = picked
+        allowed, reason = workflow.can_schedule(selected_adapter)
         if not allowed:
             raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=reason)
         try:
             return manager.spawn_session(
                 project_id=body.project_id,
-                adapter_name=body.adapter,
+                adapter_name=selected_adapter,
                 isolation_mode=body.isolation_mode,
                 extra_args=body.extra_args,
                 rows=body.rows,
@@ -293,14 +345,23 @@ def create_app(
         if body.send_pty_confirm and updated["session_id"]:
             with contextlib.suppress(KeyError):
                 manager.send_input(updated["session_id"], "y\r\n" if body.decision == "approved" else "n\r\n")
-        if updated["action_type"] in ("merge_task", "critique_escalation"):
+        if updated["action_type"] in ("merge_task", "critique_escalation", "budget_exceeded"):
             task_id = updated["payload"].get("task_id")
             if isinstance(task_id, str):
                 if body.decision == "approved":
-                    database.update_task(task_id, status="done")
-                    database.unlock_ready_dependents(task_id)
+                    if updated["action_type"] == "budget_exceeded":
+                        cur = database.get_task(task_id)
+                        if cur:
+                            with database.transaction() as conn:
+                                conn.execute(
+                                    "UPDATE tasks SET budget_turns = ?, status = 'ready' WHERE id = ?",
+                                    (int(cur["used_turns"]) + 10, task_id),
+                                )
+                    else:
+                        database.update_task(task_id, status="done")
+                        database.unlock_ready_dependents(task_id)
                 else:
-                    database.update_task(task_id, status="ready")
+                    database.update_task(task_id, status="ready" if updated["action_type"] != "budget_exceeded" else "failed")
                 manager.emit_event({"type": "task_updated", "task": database.get_task(task_id)})
         database.append_audit(
             actor="user",
@@ -431,7 +492,7 @@ def create_app(
     @app.post("/api/heartbeats/trigger", dependencies=[Depends(require_bearer)])
     def trigger_heartbeat(body: HeartbeatTriggerRequest) -> dict[str, Any]:
         try:
-            brief = workflow.build_heartbeat_brief(
+            brief, comp_stats = workflow.build_heartbeat_payload(
                 project_id=body.project_id,
                 agent_role=body.agent_role,
                 task_id=body.task_id,
@@ -445,15 +506,91 @@ def create_app(
                 injected = True
             except KeyError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc
+        ledger.record_turn_usage(
+            project_id=body.project_id,
+            agent_id=body.agent_role,
+            turns=1,
+            est_input_tokens=comp_stats.est_compressed_tokens,
+            saved_tokens=comp_stats.saved_tokens,
+            task_id=body.task_id,
+        )
         manager.emit_event(
             {
                 "type": "heartbeat_triggered",
                 "project_id": body.project_id,
                 "agent_role": body.agent_role,
                 "injected": injected,
+                "saved_tokens": comp_stats.saved_tokens,
             }
         )
-        return {"brief": brief, "injected": injected}
+        return {"brief": brief, "injected": injected, "saved_tokens": comp_stats.saved_tokens}
+
+    # --- Milestone 3: Token & Quota ERP Ledger, ReToken, Caveman ---
+
+    @app.get("/api/ledger/summary", dependencies=[Depends(require_bearer)])
+    def ledger_summary(project_id: str | None = None) -> dict[str, Any]:
+        summary = database.summarize_usage(project_id=project_id)
+        cooldowns: list[dict[str, Any]] = []
+        for det in adapter_registry.list_detected():
+            cooling, until = quota_router.is_on_cooldown(det.name)
+            cooldowns.append(
+                {
+                    "adapter": det.name,
+                    "available": det.available,
+                    "on_cooldown": cooling,
+                    "cooldown_until": until,
+                }
+            )
+        return {
+            **summary,
+            "retoken": asdict(retoken_mgr.status()),
+            "adapters_quota": cooldowns,
+        }
+
+    @app.post("/api/ledger/record", dependencies=[Depends(require_bearer)])
+    def ledger_record(body: UsageRecordRequest) -> dict[str, Any]:
+        if database.get_project(body.project_id) is None:
+            raise HTTPException(status_code=404, detail=f"Unknown project: {body.project_id}")
+        entry, budget = ledger.record_turn_usage(
+            project_id=body.project_id,
+            agent_id=body.agent_id,
+            turns=body.turns,
+            duration_ms=body.duration_ms,
+            est_input_tokens=body.est_input_tokens,
+            est_output_tokens=body.est_output_tokens,
+            saved_tokens=body.saved_tokens,
+            task_id=body.task_id,
+        )
+        return {"entry": entry, "budget": asdict(budget) if budget else None}
+
+    @app.post("/api/quota/cooldown", dependencies=[Depends(require_bearer)])
+    def quota_cooldown(body: QuotaCooldownRequest) -> dict[str, Any]:
+        agent = quota_router.mark_cooldown(body.adapter_type, seconds=body.seconds)
+        manager.emit_event({"type": "quota_updated", "adapter": body.adapter_type, "on_cooldown": True})
+        return agent or {"adapter": body.adapter_type, "status": "rate_limited"}
+
+    @app.post("/api/quota/clear", dependencies=[Depends(require_bearer)])
+    def quota_clear(body: QuotaClearRequest) -> dict[str, Any]:
+        agent = quota_router.clear_cooldown(body.adapter_type)
+        manager.emit_event({"type": "quota_updated", "adapter": body.adapter_type, "on_cooldown": False})
+        return agent or {"adapter": body.adapter_type, "status": "idle"}
+
+    @app.get("/api/quota/route", dependencies=[Depends(require_bearer)])
+    def quota_route(preferred: str) -> dict[str, Any]:
+        selected, reason = quota_router.pick_adapter(preferred)
+        return {"preferred": preferred, "selected": selected, "reason": reason}
+
+    @app.post("/api/optimizer/compress", dependencies=[Depends(require_bearer)])
+    def optimizer_compress(body: OptimizeCompressRequest) -> dict[str, Any]:
+        if body.kind == "log":
+            compacted, saved = compact_command_output(body.text)
+            return {
+                "compressed": compacted,
+                "saved_tokens": saved,
+                "mode": retoken_mgr.status().mode,
+            }
+        stats = caveman_compress(body.text)
+        return asdict(stats)
 
     @app.websocket("/ws/events")
     async def ws_events(websocket: WebSocket) -> None:

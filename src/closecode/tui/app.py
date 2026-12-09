@@ -75,7 +75,7 @@ class CloseCodeTui(App[None]):
     #pty-input {
         width: 1fr;
     }
-    #diff-log, #audit-log, #bus-log {
+    #diff-log, #audit-log, #bus-log, #ledger-log {
         height: 1fr;
         border: solid $surface-lighten-1;
     }
@@ -172,6 +172,11 @@ class CloseCodeTui(App[None]):
                             yield Button("Post", id="btn-bus-post", variant="primary")
                     with TabPane("Diff", id="tab-diff"):
                         yield RichLog(id="diff-log", highlight=False, markup=False)
+                    with TabPane("Token Ledger", id="tab-ledger"):
+                        yield Static("Loading ledger...", id="ledger-banner")
+                        with Horizontal(id="ledger-actions"):
+                            yield Button("Clear Selected Adapter Cooldown", id="btn-clear-cooldown", variant="warning")
+                        yield RichLog(id="ledger-log", highlight=False, markup=False)
                     with TabPane("Approvals & Audit", id="tab-approvals"):
                         yield Static("No pending approvals", id="approval-banner")
                         with Horizontal(id="approval-actions"):
@@ -208,6 +213,7 @@ class CloseCodeTui(App[None]):
             task_q = f"?project_id={self.selected_project_id}" if self.selected_project_id else ""
             self.tasks = await self._api("GET", f"/api/tasks{task_q}")
             self.messages = await self._api("GET", f"/api/messages{task_q}")
+            ledger_summary = await self._api("GET", f"/api/ledger/summary{task_q}")
 
             adapter_opts = [
                 (f"{a['name']} ({'ok' if a['available'] else 'missing'})", a["name"])
@@ -256,6 +262,24 @@ class CloseCodeTui(App[None]):
             for m in self.messages:
                 target = f" -> @{m['to_agent']}" if m.get("to_agent") else ""
                 bus_log.write(f"[{m['kind']}] {m['from_agent']}{target}: {m['body']}")
+
+            totals = ledger_summary.get("totals") or {}
+            retoken = ledger_summary.get("retoken") or {}
+            self.query_one("#ledger-banner", Static).update(
+                f"Turns: {totals.get('turns', 0)} | In: {totals.get('est_input_tokens', 0)} | "
+                f"Out: {totals.get('est_output_tokens', 0)} | Saved: {totals.get('saved_tokens', 0)} | "
+                f"ReToken: {retoken.get('mode', 'builtin_compactor')}"
+            )
+            ledger_log = self.query_one("#ledger-log", RichLog)
+            ledger_log.clear()
+            for q in ledger_summary.get("adapters_quota", []):
+                ledger_log.write(
+                    f"[quota] {q['adapter']}: available={q['available']} cooldown={q['on_cooldown']} until={q.get('cooldown_until') or '-'}"
+                )
+            for row in ledger_summary.get("by_agent", []):
+                ledger_log.write(
+                    f"[usage] {row['agent_id']}: turns={row['turns']} in={row['est_input_tokens']} saved={row['saved_tokens']}"
+                )
 
     async def _listen_events(self) -> None:
         ws_url = f"{self.ws_base}/ws/events?token={self.token}"
@@ -348,6 +372,8 @@ class CloseCodeTui(App[None]):
             await self._trigger_heartbeat()
         elif btn == "btn-bus-post":
             await self._post_bus_message()
+        elif btn == "btn-clear-cooldown":
+            await self._clear_selected_cooldown()
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "pty-input":
@@ -495,4 +521,10 @@ class CloseCodeTui(App[None]):
                     "kind": "note",
                 },
             )
+            await self.action_refresh_all()
+
+    async def _clear_selected_cooldown(self) -> None:
+        adapter = str(self.query_one("#adapter-select", Select).value or "claude")
+        with contextlib.suppress(Exception):
+            await self._api("POST", "/api/quota/clear", {"adapter_type": adapter})
             await self.action_refresh_all()

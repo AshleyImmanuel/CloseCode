@@ -50,10 +50,12 @@ class SessionManager:
         db: Database,
         registry: AdapterRegistry | None = None,
         lock_registry: SharedLockRegistry | None = None,
+        on_rate_limit: Callable[[str], None] | None = None,
     ) -> None:
         self.db = db
         self.registry = registry or AdapterRegistry()
         self.lock_registry = lock_registry or SharedLockRegistry()
+        self.on_rate_limit = on_rate_limit
         self._sessions: dict[str, LiveSession] = {}
         self._event_listeners: set[asyncio.Queue[dict[str, Any]]] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -209,6 +211,8 @@ class SessionManager:
                             payload={"excerpt": redact_secrets(chunk[-300:])},
                         )
                         self._emit_global({"type": "approval_created", "approval": appr})
+                    elif new_state == AgentState.RATE_LIMITED and self.on_rate_limit is not None:
+                        self.on_rate_limit(live.adapter.spec.name)
 
             final_state = AgentState.STOPPED
             if not live.stop_requested:

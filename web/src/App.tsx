@@ -58,6 +58,33 @@ interface BusMessage {
   created_at: string;
 }
 
+interface LedgerSummary {
+  totals: {
+    turns: number;
+    duration_ms: number;
+    est_input_tokens: number;
+    est_output_tokens: number;
+    saved_tokens: number;
+  };
+  by_agent: Array<{
+    agent_id: string;
+    turns: number;
+    est_input_tokens: number;
+    est_output_tokens: number;
+    saved_tokens: number;
+  }>;
+  retoken: {
+    installed: boolean;
+    mode: string;
+  };
+  adapters_quota: Array<{
+    adapter: string;
+    available: boolean;
+    on_cooldown: boolean;
+    cooldown_until: string | null;
+  }>;
+}
+
 const KANBAN_COLUMNS = [
   "backlog",
   "ready",
@@ -83,18 +110,22 @@ function resolveToken(): string {
 
 export function App() {
   const [token, setToken] = useState<string>(() => resolveToken());
-  const [view, setView] = useState<"terminals" | "kanban" | "bus">("terminals");
+  const [view, setView] = useState<"terminals" | "kanban" | "bus" | "ledger">("terminals");
   const [projects, setProjects] = useState<Project[]>([]);
   const [adapters, setAdapters] = useState<AdapterInfo[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [tasks, setTasks] = useState<TaskItem[]>([]);
   const [messages, setMessages] = useState<BusMessage[]>([]);
+  const [ledger, setLedger] = useState<LedgerSummary | null>(null);
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
   const [newProjPath, setNewProjPath] = useState<string>("");
   const [newProjName, setNewProjName] = useState<string>("");
   const [spawnAdapter, setSpawnAdapter] = useState<string>("claude");
   const [spawnIsolation, setSpawnIsolation] = useState<string>("worktree");
+  const [autoFallback, setAutoFallback] = useState<boolean>(true);
+  const [optInput, setOptInput] = useState<string>("");
+  const [optOutput, setOptOutput] = useState<string>("");
   const [taskTitle, setTaskTitle] = useState<string>("");
   const [taskTopo, setTaskTopo] = useState<string>("critique");
   const [taskDependsOn, setTaskDependsOn] = useState<string>("");
@@ -127,13 +158,14 @@ export function App() {
     if (!token) return;
     try {
       const projQ = selectedProjectId ? `?project_id=${encodeURIComponent(selectedProjectId)}` : "";
-      const [p, a, s, ap, t, m] = await Promise.all([
+      const [p, a, s, ap, t, m, l] = await Promise.all([
         api<Project[]>("/api/projects"),
         api<AdapterInfo[]>("/api/adapters"),
         api<Session[]>("/api/sessions"),
         api<Approval[]>("/api/approvals?status_filter=pending"),
         api<TaskItem[]>(`/api/tasks${projQ}`),
         api<BusMessage[]>(`/api/messages${projQ}`),
+        api<LedgerSummary>(`/api/ledger/summary${projQ}`),
       ]);
       setProjects(p);
       setAdapters(a);
@@ -141,6 +173,7 @@ export function App() {
       setApprovals(ap);
       setTasks(t);
       setMessages(m);
+      setLedger(l);
       if (p.length > 0 && !selectedProjectId) {
         setSelectedProjectId(p[0].id);
       }
@@ -193,6 +226,7 @@ export function App() {
           project_id: selectedProjectId,
           adapter: spawnAdapter,
           isolation_mode: spawnIsolation,
+          auto_fallback: autoFallback,
         }),
       });
       await refresh();
@@ -305,6 +339,24 @@ export function App() {
     await refresh();
   }
 
+  async function handleToggleCooldown(adapterName: string, currentlyCooling: boolean) {
+    if (currentlyCooling) {
+      await api("/api/quota/clear", { method: "POST", body: JSON.stringify({ adapter_type: adapterName }) });
+    } else {
+      await api("/api/quota/cooldown", { method: "POST", body: JSON.stringify({ adapter_type: adapterName, seconds: 300 }) });
+    }
+    await refresh();
+  }
+
+  async function handleCompressTest(kind: "prompt" | "log") {
+    if (!optInput.trim()) return;
+    const res = await api<{ compressed: string; saved_tokens: number }>("/api/optimizer/compress", {
+      method: "POST",
+      body: JSON.stringify({ text: optInput, kind }),
+    });
+    setOptOutput(`[saved ~${res.saved_tokens} tokens]\n${res.compressed}`);
+  }
+
   if (!token) {
     return (
       <div style={{ padding: 32, maxWidth: 460, margin: "80px auto" }}>
@@ -347,6 +399,9 @@ export function App() {
           </button>
           <button className={`tab-btn ${view === "bus" ? "active" : ""}`} onClick={() => setView("bus")}>
             Critique Bus ({messages.length})
+          </button>
+          <button className={`tab-btn ${view === "ledger" ? "active" : ""}`} onClick={() => setView("ledger")}>
+            Token Ledger ({ledger?.totals.saved_tokens ?? 0} saved)
           </button>
         </div>
 
@@ -431,6 +486,10 @@ export function App() {
               <button className="primary" onClick={() => void handleSpawn()} disabled={!selectedProjectId}>
                 Launch Agent Session
               </button>
+              <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 12, color: "var(--muted)" }}>
+                <input type="checkbox" checked={autoFallback} onChange={(e) => setAutoFallback(e.target.checked)} />
+                Auto-Fallback
+              </label>
               <button className="ghost" onClick={() => void handleHeartbeat()} disabled={!selectedProjectId}>
                 Send Heartbeat
               </button>
@@ -571,6 +630,60 @@ export function App() {
                 Post Message
               </button>
             </div>
+          </>
+        )}
+
+        {view === "ledger" && (
+          <>
+            <div className="kpi-grid">
+              <div className="kpi-card">
+                <div className="kpi-label">Total Turns</div>
+                <div className="kpi-value">{ledger?.totals.turns ?? 0}</div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">Est. Input Tokens</div>
+                <div className="kpi-value">{ledger?.totals.est_input_tokens ?? 0}</div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">Tokens Saved</div>
+                <div className="kpi-value" style={{ color: "var(--good)" }}>{ledger?.totals.saved_tokens ?? 0}</div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">Optimizer Mode</div>
+                <div className="kpi-value" style={{ fontSize: 15 }}>{ledger?.retoken.mode ?? "builtin_compactor"}</div>
+              </div>
+            </div>
+
+            <div className="section-hdr" style={{ marginTop: 6 }}>CLI Quota & Fallback Status</div>
+            <div className="kpi-grid">
+              {(ledger?.adapters_quota ?? []).map((q) => (
+                <div key={q.adapter} className="kpi-card">
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <strong>{q.adapter}</strong>
+                    <span className="badge">{q.on_cooldown ? "COOLDOWN" : q.available ? "READY" : "MISSING"}</span>
+                  </div>
+                  <div style={{ fontSize: 11, color: "var(--muted)", margin: "6px 0" }}>
+                    {q.cooldown_until ? `until ${q.cooldown_until}` : "available for routing"}
+                  </div>
+                  <button className="ghost" onClick={() => void handleToggleCooldown(q.adapter, q.on_cooldown)}>
+                    {q.on_cooldown ? "Clear Cooldown" : "Simulate Cooldown"}
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            <div className="section-hdr" style={{ marginTop: 6 }}>Caveman / ReToken Compactor Preview</div>
+            <div className="toolbar">
+              <input
+                style={{ flex: 1 }}
+                placeholder="Paste prompt or verbose build log to preview compression..."
+                value={optInput}
+                onChange={(e) => setOptInput(e.target.value)}
+              />
+              <button className="primary" onClick={() => void handleCompressTest("prompt")}>Compress Prompt</button>
+              <button className="ghost" onClick={() => void handleCompressTest("log")}>Compact Log</button>
+            </div>
+            {optOutput && <div className="diff-box">{optOutput}</div>}
           </>
         )}
       </main>

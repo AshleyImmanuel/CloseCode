@@ -689,3 +689,154 @@ class Database:
                 tuple(params),
             ).fetchall()
             return [dict(r) for r in reversed(rows)]
+
+    # --- Agents & Cooldowns ---
+
+    def upsert_agent(
+        self,
+        agent_id: str,
+        adapter_type: str,
+        binary_path: str,
+        role: str = "generalist",
+        status: str = "idle",
+        cooldown_until: str | None = None,
+        max_concurrency: int = 3,
+    ) -> dict[str, Any]:
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO agents (id, adapter_type, binary_path, role, status, cooldown_until, max_concurrency)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    adapter_type = excluded.adapter_type,
+                    binary_path = excluded.binary_path,
+                    role = excluded.role,
+                    status = excluded.status,
+                    cooldown_until = excluded.cooldown_until,
+                    max_concurrency = excluded.max_concurrency
+                """,
+                (agent_id, adapter_type, binary_path, role, status, cooldown_until, max_concurrency),
+            )
+            row = conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
+            return dict(row)
+
+    def get_agent(self, agent_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
+            return dict(row) if row else None
+
+    def list_agents(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM agents ORDER BY id ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def set_agent_cooldown(self, agent_id: str, cooldown_until: str | None, status: str = "rate_limited") -> dict[str, Any] | None:
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO agents (id, adapter_type, binary_path, role, status, cooldown_until, max_concurrency)
+                VALUES (?, ?, ?, 'generalist', ?, ?, 3)
+                ON CONFLICT(id) DO UPDATE SET status = excluded.status, cooldown_until = excluded.cooldown_until
+                """,
+                (agent_id, agent_id, agent_id, status if cooldown_until else "idle", cooldown_until),
+            )
+            row = conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
+            return dict(row) if row else None
+
+    # --- Usage Ledger & Task Turns ---
+
+    def increment_task_turns(self, task_id: str, turns: int = 1) -> dict[str, Any] | None:
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE tasks SET used_turns = used_turns + ?, updated_at = ? WHERE id = ?",
+                (turns, _utc_now(), task_id),
+            )
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            return self._row_to_task(conn, row) if row else None
+
+    def record_usage(
+        self,
+        project_id: str,
+        agent_id: str,
+        turns: int = 1,
+        duration_ms: int = 0,
+        est_input_tokens: int = 0,
+        est_output_tokens: int = 0,
+        saved_tokens: int = 0,
+        task_id: str | None = None,
+    ) -> dict[str, Any]:
+        entry_id = f"use_{uuid.uuid4().hex[:10]}"
+        now = _utc_now()
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO usage_ledger (
+                    id, project_id, task_id, agent_id, turns, duration_ms,
+                    est_input_tokens, est_output_tokens, saved_tokens, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry_id,
+                    project_id,
+                    task_id,
+                    agent_id,
+                    turns,
+                    duration_ms,
+                    est_input_tokens,
+                    est_output_tokens,
+                    saved_tokens,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM usage_ledger WHERE id = ?", (entry_id,)).fetchone()
+            return dict(row)
+
+    def summarize_usage(self, project_id: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            where = "WHERE project_id = ?" if project_id else ""
+            params: tuple[Any, ...] = (project_id,) if project_id else ()
+            totals = self._conn.execute(
+                f"""
+                SELECT
+                    COALESCE(SUM(turns), 0) AS turns,
+                    COALESCE(SUM(duration_ms), 0) AS duration_ms,
+                    COALESCE(SUM(est_input_tokens), 0) AS est_input_tokens,
+                    COALESCE(SUM(est_output_tokens), 0) AS est_output_tokens,
+                    COALESCE(SUM(saved_tokens), 0) AS saved_tokens
+                FROM usage_ledger {where}
+                """,
+                params,
+            ).fetchone()
+            by_agent = self._conn.execute(
+                f"""
+                SELECT
+                    agent_id,
+                    COALESCE(SUM(turns), 0) AS turns,
+                    COALESCE(SUM(est_input_tokens), 0) AS est_input_tokens,
+                    COALESCE(SUM(est_output_tokens), 0) AS est_output_tokens,
+                    COALESCE(SUM(saved_tokens), 0) AS saved_tokens
+                FROM usage_ledger {where}
+                GROUP BY agent_id
+                ORDER BY turns DESC
+                """,
+                params,
+            ).fetchall()
+            by_project = self._conn.execute(
+                f"""
+                SELECT
+                    project_id,
+                    COALESCE(SUM(turns), 0) AS turns,
+                    COALESCE(SUM(est_input_tokens), 0) AS est_input_tokens,
+                    COALESCE(SUM(est_output_tokens), 0) AS est_output_tokens,
+                    COALESCE(SUM(saved_tokens), 0) AS saved_tokens
+                FROM usage_ledger {where}
+                GROUP BY project_id
+                ORDER BY turns DESC
+                """,
+                params,
+            ).fetchall()
+            return {
+                "totals": dict(totals) if totals else {},
+                "by_agent": [dict(r) for r in by_agent],
+                "by_project": [dict(r) for r in by_project],
+            }
