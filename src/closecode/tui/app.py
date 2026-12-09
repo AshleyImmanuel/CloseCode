@@ -75,9 +75,29 @@ class CloseCodeTui(App[None]):
     #pty-input {
         width: 1fr;
     }
-    #diff-log, #audit-log {
+    #diff-log, #audit-log, #bus-log {
         height: 1fr;
         border: solid $surface-lighten-1;
+    }
+    #tasks-list {
+        height: 1fr;
+        border: solid $surface-lighten-1;
+    }
+    #task-form, #task-actions, #bus-form {
+        height: 3;
+        margin-bottom: 1;
+    }
+    #task-title-input, #bus-body-input {
+        width: 1fr;
+        margin-right: 1;
+    }
+    #task-topo-select {
+        width: 18;
+        margin-right: 1;
+    }
+    #bus-to-input {
+        width: 20;
+        margin-right: 1;
     }
     """
 
@@ -96,9 +116,12 @@ class CloseCodeTui(App[None]):
         self.projects: list[dict[str, Any]] = []
         self.adapters: list[dict[str, Any]] = []
         self.sessions: list[dict[str, Any]] = []
+        self.tasks: list[dict[str, Any]] = []
+        self.messages: list[dict[str, Any]] = []
         self.approvals: list[dict[str, Any]] = []
         self.selected_project_id: str | None = None
         self.selected_session_id: str | None = None
+        self.selected_task_id: str | None = None
         self._pty_ws: Any = None
         self._pty_task: asyncio.Task[None] | None = None
         self._events_task: asyncio.Task[None] | None = None
@@ -124,6 +147,29 @@ class CloseCodeTui(App[None]):
                         with Horizontal(id="pty-input-row"):
                             yield Input(placeholder="Send prompt or command to active agent...", id="pty-input")
                             yield Button("Send", id="btn-send", variant="primary")
+                    with TabPane("Kanban & DAG", id="tab-kanban"):
+                        with Horizontal(id="task-form"):
+                            yield Input(placeholder="New task title...", id="task-title-input")
+                            yield Select(
+                                [("critique", "critique"), ("solo", "solo"), ("parallel", "parallel"), ("lead", "lead")],
+                                id="task-topo-select",
+                                value="critique",
+                                allow_blank=False,
+                            )
+                            yield Button("Add Task", id="btn-add-task", variant="success")
+                        yield ListView(id="tasks-list")
+                        with Horizontal(id="task-actions"):
+                            yield Button("Claim", id="btn-task-claim", variant="primary")
+                            yield Button("Req Critique", id="btn-task-req", variant="warning")
+                            yield Button("Approve", id="btn-task-approve", variant="success")
+                            yield Button("Req Changes", id="btn-task-changes", variant="error")
+                            yield Button("Heartbeat", id="btn-task-hb", variant="default")
+                    with TabPane("Critique Bus", id="tab-bus"):
+                        yield RichLog(id="bus-log", highlight=False, markup=False, wrap=True)
+                        with Horizontal(id="bus-form"):
+                            yield Input(placeholder="@to (optional)", id="bus-to-input")
+                            yield Input(placeholder="Post note or critique to teammates...", id="bus-body-input")
+                            yield Button("Post", id="btn-bus-post", variant="primary")
                     with TabPane("Diff", id="tab-diff"):
                         yield RichLog(id="diff-log", highlight=False, markup=False)
                     with TabPane("Approvals & Audit", id="tab-approvals"):
@@ -157,6 +203,11 @@ class CloseCodeTui(App[None]):
             self.sessions = await self._api("GET", "/api/sessions")
             self.approvals = await self._api("GET", "/api/approvals?status_filter=pending")
             audits = await self._api("GET", "/api/audit?limit=40")
+            if self.projects and self.selected_project_id is None:
+                self.selected_project_id = self.projects[0]["id"]
+            task_q = f"?project_id={self.selected_project_id}" if self.selected_project_id else ""
+            self.tasks = await self._api("GET", f"/api/tasks{task_q}")
+            self.messages = await self._api("GET", f"/api/messages{task_q}")
 
             adapter_opts = [
                 (f"{a['name']} ({'ok' if a['available'] else 'missing'})", a["name"])
@@ -191,6 +242,20 @@ class CloseCodeTui(App[None]):
             audit_log.clear()
             for entry in audits:
                 audit_log.write(f"{entry['created_at']} | {entry['actor']} | {entry['event_type']} | {json.dumps(entry['detail'])}")
+
+            tasks_lv = self.query_one("#tasks-list", ListView)
+            await tasks_lv.clear()
+            for t in self.tasks:
+                deps = len(t.get("depends_on") or [])
+                owner = t.get("assigned_agent_id") or "-"
+                line = f"[{t['status']}] {t['title']} ({t['topology']} | {owner} | r{t['critique_round']}/{t['max_rounds']} | deps:{deps})"
+                await tasks_lv.append(ListItem(Static(line), id=f"task-{t['id']}"))
+
+            bus_log = self.query_one("#bus-log", RichLog)
+            bus_log.clear()
+            for m in self.messages:
+                target = f" -> @{m['to_agent']}" if m.get("to_agent") else ""
+                bus_log.write(f"[{m['kind']}] {m['from_agent']}{target}: {m['body']}")
 
     async def _listen_events(self) -> None:
         ws_url = f"{self.ws_base}/ws/events?token={self.token}"
@@ -238,10 +303,13 @@ class CloseCodeTui(App[None]):
         item_id = event.item.id or ""
         if item_id.startswith("proj-"):
             self.selected_project_id = item_id[len("proj-") :]
+            await self.action_refresh_all()
         elif item_id.startswith("sess-"):
             sess_id = item_id[len("sess-") :]
             await self._attach_pty(sess_id)
             await self._refresh_diff(sess_id)
+        elif item_id.startswith("task-"):
+            self.selected_task_id = item_id[len("task-") :]
 
     async def _refresh_diff(self, session_id: str) -> None:
         diff_log = self.query_one("#diff-log", RichLog)
@@ -266,10 +334,28 @@ class CloseCodeTui(App[None]):
             await self._decide_latest("approved")
         elif btn == "btn-deny" and self.approvals:
             await self._decide_latest("denied")
+        elif btn == "btn-add-task":
+            await self._create_task()
+        elif btn == "btn-task-claim" and self.selected_task_id:
+            await self._claim_selected_task()
+        elif btn == "btn-task-req" and self.selected_task_id:
+            await self._request_task_critique()
+        elif btn == "btn-task-approve" and self.selected_task_id:
+            await self._submit_task_critique("approve")
+        elif btn == "btn-task-changes" and self.selected_task_id:
+            await self._submit_task_critique("request_changes")
+        elif btn == "btn-task-hb" and self.selected_project_id:
+            await self._trigger_heartbeat()
+        elif btn == "btn-bus-post":
+            await self._post_bus_message()
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "pty-input":
             await self._send_input_box()
+        elif event.input.id == "task-title-input":
+            await self._create_task()
+        elif event.input.id == "bus-body-input":
+            await self._post_bus_message()
 
     async def _spawn_selected(self) -> None:
         if not self.selected_project_id:
@@ -321,5 +407,92 @@ class CloseCodeTui(App[None]):
                 "POST",
                 f"/api/approvals/{top['id']}/decide",
                 {"decision": decision, "send_pty_confirm": top["action_type"] == "cli_prompt"},
+            )
+            await self.action_refresh_all()
+
+    async def _create_task(self) -> None:
+        if not self.selected_project_id:
+            return
+        title_inp = self.query_one("#task-title-input", Input)
+        title = title_inp.value.strip()
+        if not title:
+            return
+        topo = str(self.query_one("#task-topo-select", Select).value or "critique")
+        title_inp.value = ""
+        with contextlib.suppress(Exception):
+            created = await self._api(
+                "POST",
+                "/api/tasks",
+                {"project_id": self.selected_project_id, "title": title, "topology": topo},
+            )
+            self.selected_task_id = created["id"]
+            await self.action_refresh_all()
+
+    async def _claim_selected_task(self) -> None:
+        adapter = str(self.query_one("#adapter-select", Select).value or "claude")
+        with contextlib.suppress(Exception):
+            await self._api("POST", f"/api/tasks/{self.selected_task_id}/claim", {"agent_id": adapter})
+            await self.action_refresh_all()
+
+    async def _request_task_critique(self) -> None:
+        adapter = str(self.query_one("#adapter-select", Select).value or "codex")
+        with contextlib.suppress(Exception):
+            await self._api(
+                "POST",
+                f"/api/tasks/{self.selected_task_id}/request-critique",
+                {"from_agent": adapter, "reviewer_role": "claude", "summary": "Ready for peer review"},
+            )
+            await self.action_refresh_all()
+
+    async def _submit_task_critique(self, verdict: str) -> None:
+        with contextlib.suppress(Exception):
+            await self._api(
+                "POST",
+                f"/api/tasks/{self.selected_task_id}/critique",
+                {
+                    "reviewer_agent": "reviewer",
+                    "verdict": verdict,
+                    "comments": "Approved in TUI" if verdict == "approve" else "Changes requested in TUI",
+                },
+            )
+            await self.action_refresh_all()
+
+    async def _trigger_heartbeat(self) -> None:
+        adapter = str(self.query_one("#adapter-select", Select).value or "claude")
+        with contextlib.suppress(Exception):
+            res = await self._api(
+                "POST",
+                "/api/heartbeats/trigger",
+                {
+                    "project_id": self.selected_project_id,
+                    "agent_role": adapter,
+                    "task_id": self.selected_task_id,
+                    "session_id": self.selected_session_id,
+                },
+            )
+            self.query_one("#bus-log", RichLog).write(f"[heartbeat] injected={res['injected']}\n{res['brief']}")
+
+    async def _post_bus_message(self) -> None:
+        if not self.selected_project_id:
+            return
+        to_inp = self.query_one("#bus-to-input", Input)
+        body_inp = self.query_one("#bus-body-input", Input)
+        body = body_inp.value.strip()
+        if not body:
+            return
+        to_agent = to_inp.value.strip().lstrip("@") or None
+        body_inp.value = ""
+        with contextlib.suppress(Exception):
+            await self._api(
+                "POST",
+                "/api/messages",
+                {
+                    "project_id": self.selected_project_id,
+                    "from_agent": "human",
+                    "to_agent": to_agent,
+                    "task_id": self.selected_task_id,
+                    "body": body,
+                    "kind": "note",
+                },
             )
             await self.action_refresh_all()

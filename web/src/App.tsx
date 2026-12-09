@@ -33,6 +33,40 @@ interface Approval {
   status: string;
 }
 
+interface TaskItem {
+  id: string;
+  project_id: string;
+  title: string;
+  description: string;
+  topology: string;
+  isolation_mode: string;
+  status: string;
+  assigned_agent_id: string | null;
+  critique_round: number;
+  max_rounds: number;
+  depends_on: string[];
+}
+
+interface BusMessage {
+  id: string;
+  project_id: string;
+  task_id: string | null;
+  from_agent: string;
+  to_agent: string | null;
+  kind: string;
+  body: string;
+  created_at: string;
+}
+
+const KANBAN_COLUMNS = [
+  "backlog",
+  "ready",
+  "in_progress",
+  "critique",
+  "waiting_approval",
+  "done",
+] as const;
+
 function resolveToken(): string {
   const hash = window.location.hash;
   if (hash.includes("token=")) {
@@ -49,15 +83,24 @@ function resolveToken(): string {
 
 export function App() {
   const [token, setToken] = useState<string>(() => resolveToken());
+  const [view, setView] = useState<"terminals" | "kanban" | "bus">("terminals");
   const [projects, setProjects] = useState<Project[]>([]);
   const [adapters, setAdapters] = useState<AdapterInfo[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
+  const [tasks, setTasks] = useState<TaskItem[]>([]);
+  const [messages, setMessages] = useState<BusMessage[]>([]);
   const [approvals, setApprovals] = useState<Approval[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
   const [newProjPath, setNewProjPath] = useState<string>("");
   const [newProjName, setNewProjName] = useState<string>("");
   const [spawnAdapter, setSpawnAdapter] = useState<string>("claude");
   const [spawnIsolation, setSpawnIsolation] = useState<string>("worktree");
+  const [taskTitle, setTaskTitle] = useState<string>("");
+  const [taskTopo, setTaskTopo] = useState<string>("critique");
+  const [taskDependsOn, setTaskDependsOn] = useState<string>("");
+  const [busTo, setBusTo] = useState<string>("");
+  const [busBody, setBusBody] = useState<string>("");
+  const [heartbeatPreview, setHeartbeatPreview] = useState<string>("");
   const [diffText, setDiffText] = useState<string>("");
   const [errorMsg, setErrorMsg] = useState<string>("");
 
@@ -83,16 +126,21 @@ export function App() {
   const refresh = useCallback(async () => {
     if (!token) return;
     try {
-      const [p, a, s, ap] = await Promise.all([
+      const projQ = selectedProjectId ? `?project_id=${encodeURIComponent(selectedProjectId)}` : "";
+      const [p, a, s, ap, t, m] = await Promise.all([
         api<Project[]>("/api/projects"),
         api<AdapterInfo[]>("/api/adapters"),
         api<Session[]>("/api/sessions"),
         api<Approval[]>("/api/approvals?status_filter=pending"),
+        api<TaskItem[]>(`/api/tasks${projQ}`),
+        api<BusMessage[]>(`/api/messages${projQ}`),
       ]);
       setProjects(p);
       setAdapters(a);
       setSessions(s);
       setApprovals(ap);
+      setTasks(t);
+      setMessages(m);
       if (p.length > 0 && !selectedProjectId) {
         setSelectedProjectId(p[0].id);
       }
@@ -177,6 +225,86 @@ export function App() {
     await refresh();
   }
 
+  async function handleCreateTask() {
+    if (!selectedProjectId || !taskTitle.trim()) return;
+    await api("/api/tasks", {
+      method: "POST",
+      body: JSON.stringify({
+        project_id: selectedProjectId,
+        title: taskTitle.trim(),
+        topology: taskTopo,
+        depends_on: taskDependsOn ? [taskDependsOn] : [],
+      }),
+    });
+    setTaskTitle("");
+    setTaskDependsOn("");
+    await refresh();
+  }
+
+  async function handleClaim(taskId: string) {
+    await api(`/api/tasks/${taskId}/claim`, {
+      method: "POST",
+      body: JSON.stringify({ agent_id: spawnAdapter }),
+    });
+    await refresh();
+  }
+
+  async function handleRequestCritique(task: TaskItem) {
+    const reviewer = task.assigned_agent_id === "claude" ? "codex" : "claude";
+    await api(`/api/tasks/${task.id}/request-critique`, {
+      method: "POST",
+      body: JSON.stringify({
+        from_agent: task.assigned_agent_id || spawnAdapter,
+        reviewer_role: reviewer,
+        summary: `Review requested for ${task.title}`,
+      }),
+    });
+    await refresh();
+  }
+
+  async function handleCritiqueVerdict(task: TaskItem, verdict: "approve" | "request_changes") {
+    await api(`/api/tasks/${task.id}/critique`, {
+      method: "POST",
+      body: JSON.stringify({
+        reviewer_agent: spawnAdapter,
+        verdict,
+        comments: verdict === "approve" ? "Verified in Web ERP" : "Needs fixes before merge",
+      }),
+    });
+    await refresh();
+  }
+
+  async function handleHeartbeat(taskId?: string) {
+    if (!selectedProjectId) return;
+    const activeForProj = sessions.find((s) => s.project_id === selectedProjectId && s.status !== "stopped");
+    const res = await api<{ brief: string; injected: boolean }>("/api/heartbeats/trigger", {
+      method: "POST",
+      body: JSON.stringify({
+        project_id: selectedProjectId,
+        agent_role: spawnAdapter,
+        task_id: taskId ?? null,
+        session_id: activeForProj?.id ?? null,
+      }),
+    });
+    setHeartbeatPreview(`[injected=${res.injected}]\n${res.brief}`);
+  }
+
+  async function handlePostBus() {
+    if (!selectedProjectId || !busBody.trim()) return;
+    await api("/api/messages", {
+      method: "POST",
+      body: JSON.stringify({
+        project_id: selectedProjectId,
+        from_agent: "human",
+        to_agent: busTo.trim().replace(/^@/, "") || null,
+        body: busBody.trim(),
+        kind: "note",
+      }),
+    });
+    setBusBody("");
+    await refresh();
+  }
+
   if (!token) {
     return (
       <div style={{ padding: 32, maxWidth: 460, margin: "80px auto" }}>
@@ -209,9 +337,22 @@ export function App() {
           <span>CloseCode ERP</span>
           <span className="badge">127.0.0.1 Local-Only</span>
         </div>
+
+        <div className="tabs">
+          <button className={`tab-btn ${view === "terminals" ? "active" : ""}`} onClick={() => setView("terminals")}>
+            Terminals ({activeSessions.length})
+          </button>
+          <button className={`tab-btn ${view === "kanban" ? "active" : ""}`} onClick={() => setView("kanban")}>
+            Kanban & DAG ({tasks.length})
+          </button>
+          <button className={`tab-btn ${view === "bus" ? "active" : ""}`} onClick={() => setView("bus")}>
+            Critique Bus ({messages.length})
+          </button>
+        </div>
+
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
           <span style={{ fontSize: 12, color: "var(--muted)" }}>
-            Active: {activeSessions.length} | Pending Approvals: {approvals.length}
+            Approvals: {approvals.length}
           </span>
           <button className="ghost" onClick={() => void refresh()}>Refresh</button>
         </div>
@@ -273,52 +414,165 @@ export function App() {
       </aside>
 
       <main className="main">
-        <div className="toolbar">
-          <select value={spawnAdapter} onChange={(e) => setSpawnAdapter(e.target.value)}>
-            {adapters.map((a) => (
-              <option key={a.name} value={a.name}>
-                {a.name} ({a.available ? "ready" : "missing"})
-              </option>
-            ))}
-          </select>
-          <select value={spawnIsolation} onChange={(e) => setSpawnIsolation(e.target.value)}>
-            <option value="worktree">worktree (isolated branch)</option>
-            <option value="shared">shared (same folder)</option>
-          </select>
-          <button className="primary" onClick={() => void handleSpawn()} disabled={!selectedProjectId}>
-            Launch Agent Session
-          </button>
-          {errorMsg && <span style={{ color: "#fca5a5", fontSize: 12 }}>{errorMsg}</span>}
-        </div>
-
-        <div className="terminals-grid">
-          {activeSessions.map((sess) => {
-            const projName = projects.find((p) => p.id === sess.project_id)?.name ?? sess.project_id;
-            return (
-              <div key={sess.id} className="term-card">
-                <div className="term-hdr">
-                  <div>
-                    <span className={`status-dot status-${sess.status}`} />
-                    <strong>{sess.adapter_type}</strong> · {projName} · {sess.isolation_mode}
-                    {sess.branch_name ? ` (${sess.branch_name})` : ""}
-                  </div>
-                  <div style={{ display: "flex", gap: 6 }}>
-                    <button className="ghost" onClick={() => void handleDiff(sess.id)}>Diff</button>
-                    <button className="danger" onClick={() => void handleStop(sess.id)}>Stop</button>
-                  </div>
-                </div>
-                <TerminalPane sessionId={sess.id} token={token} />
-              </div>
-            );
-          })}
-          {activeSessions.length === 0 && (
-            <div className="term-card" style={{ justifyContent: "center", alignItems: "center", color: "var(--muted)" }}>
-              Select or add a project, pick an adapter (`claude`, `codex`, `agy`), and click Launch Agent Session.
+        {view === "terminals" && (
+          <>
+            <div className="toolbar">
+              <select value={spawnAdapter} onChange={(e) => setSpawnAdapter(e.target.value)}>
+                {adapters.map((a) => (
+                  <option key={a.name} value={a.name}>
+                    {a.name} ({a.available ? "ready" : "missing"})
+                  </option>
+                ))}
+              </select>
+              <select value={spawnIsolation} onChange={(e) => setSpawnIsolation(e.target.value)}>
+                <option value="worktree">worktree (isolated branch)</option>
+                <option value="shared">shared (same folder)</option>
+              </select>
+              <button className="primary" onClick={() => void handleSpawn()} disabled={!selectedProjectId}>
+                Launch Agent Session
+              </button>
+              <button className="ghost" onClick={() => void handleHeartbeat()} disabled={!selectedProjectId}>
+                Send Heartbeat
+              </button>
+              {errorMsg && <span style={{ color: "#fca5a5", fontSize: 12 }}>{errorMsg}</span>}
             </div>
-          )}
-        </div>
 
-        {diffText && <div className="diff-box">{diffText}</div>}
+            <div className="terminals-grid">
+              {activeSessions.map((sess) => {
+                const projName = projects.find((p) => p.id === sess.project_id)?.name ?? sess.project_id;
+                return (
+                  <div key={sess.id} className="term-card">
+                    <div className="term-hdr">
+                      <div>
+                        <span className={`status-dot status-${sess.status}`} />
+                        <strong>{sess.adapter_type}</strong> · {projName} · {sess.isolation_mode}
+                        {sess.branch_name ? ` (${sess.branch_name})` : ""}
+                      </div>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button className="ghost" onClick={() => void handleDiff(sess.id)}>Diff</button>
+                        <button className="danger" onClick={() => void handleStop(sess.id)}>Stop</button>
+                      </div>
+                    </div>
+                    <TerminalPane sessionId={sess.id} token={token} />
+                  </div>
+                );
+              })}
+              {activeSessions.length === 0 && (
+                <div className="term-card" style={{ justifyContent: "center", alignItems: "center", color: "var(--muted)" }}>
+                  Select or add a project, pick an adapter (`claude`, `codex`, `agy`), and click Launch Agent Session.
+                </div>
+              )}
+            </div>
+
+            {diffText && <div className="diff-box">{diffText}</div>}
+          </>
+        )}
+
+        {view === "kanban" && (
+          <>
+            <div className="toolbar">
+              <input
+                style={{ flex: 1, minWidth: 220 }}
+                placeholder="New task title..."
+                value={taskTitle}
+                onChange={(e) => setTaskTitle(e.target.value)}
+              />
+              <select value={taskTopo} onChange={(e) => setTaskTopo(e.target.value)}>
+                <option value="critique">critique (peer loop)</option>
+                <option value="solo">solo</option>
+                <option value="parallel">parallel</option>
+                <option value="lead">lead</option>
+              </select>
+              <select value={taskDependsOn} onChange={(e) => setTaskDependsOn(e.target.value)}>
+                <option value="">No dependency</option>
+                {tasks.map((t) => (
+                  <option key={t.id} value={t.id}>After: {t.title}</option>
+                ))}
+              </select>
+              <button className="primary" onClick={() => void handleCreateTask()} disabled={!selectedProjectId}>
+                Add Task
+              </button>
+            </div>
+
+            <div className="kanban-board">
+              {KANBAN_COLUMNS.map((col) => {
+                const colTasks = tasks.filter((t) => t.status === col);
+                return (
+                  <div key={col} className="kanban-col">
+                    <div className="kanban-col-hdr">
+                      <span>{col}</span>
+                      <span>{colTasks.length}</span>
+                    </div>
+                    {colTasks.map((t) => (
+                      <div key={t.id} className="task-card">
+                        <div style={{ fontWeight: 600 }}>{t.title}</div>
+                        <div style={{ color: "var(--muted)", fontSize: 11 }}>
+                          {t.topology} · owner: {t.assigned_agent_id ?? "-"} · round {t.critique_round}/{t.max_rounds}
+                        </div>
+                        {t.depends_on.length > 0 && (
+                          <div style={{ color: "var(--muted)", fontSize: 11 }}>deps: {t.depends_on.length}</div>
+                        )}
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                          {t.status === "ready" && (
+                            <button className="ghost" onClick={() => void handleClaim(t.id)}>Claim ({spawnAdapter})</button>
+                          )}
+                          {t.status === "in_progress" && (
+                            <button className="ghost" onClick={() => void handleRequestCritique(t)}>Req Critique</button>
+                          )}
+                          {t.status === "critique" && (
+                            <>
+                              <button className="primary" onClick={() => void handleCritiqueVerdict(t, "approve")}>Approve</button>
+                              <button className="danger" onClick={() => void handleCritiqueVerdict(t, "request_changes")}>Fix</button>
+                            </>
+                          )}
+                          <button className="ghost" onClick={() => void handleHeartbeat(t.id)}>Wake</button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })}
+            </div>
+
+            {heartbeatPreview && <div className="diff-box">{heartbeatPreview}</div>}
+          </>
+        )}
+
+        {view === "bus" && (
+          <>
+            <div className="bus-feed">
+              {messages.map((m) => (
+                <div key={m.id} className="bus-msg">
+                  <div style={{ fontSize: 11, color: "var(--muted)" }}>
+                    [{m.kind}] <strong>{m.from_agent}</strong>
+                    {m.to_agent ? ` -> @${m.to_agent}` : ""} · {m.created_at}
+                  </div>
+                  <div style={{ marginTop: 4 }}>{m.body}</div>
+                </div>
+              ))}
+              {messages.length === 0 && (
+                <div style={{ color: "var(--muted)" }}>No messages yet on this project's critique bus.</div>
+              )}
+            </div>
+            <div className="toolbar">
+              <input
+                style={{ width: 160 }}
+                placeholder="@to role (optional)"
+                value={busTo}
+                onChange={(e) => setBusTo(e.target.value)}
+              />
+              <input
+                style={{ flex: 1 }}
+                placeholder="Post critique, handoff note, or @mention..."
+                value={busBody}
+                onChange={(e) => setBusBody(e.target.value)}
+              />
+              <button className="primary" onClick={() => void handlePostBus()} disabled={!selectedProjectId}>
+                Post Message
+              </button>
+            </div>
+          </>
+        )}
       </main>
     </div>
   );

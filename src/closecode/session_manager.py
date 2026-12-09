@@ -237,6 +237,10 @@ class SessionManager:
 
         self._loop.call_soon_threadsafe(_deliver)
 
+    def emit_event(self, event: dict[str, Any]) -> None:
+        """Broadcast a lifecycle event to all connected /ws/events clients."""
+        self._emit_global(event)
+
     def _emit_global(self, event: dict[str, Any]) -> None:
         if self._loop is None or self._loop.is_closed():
             for q in list(self._event_listeners):

@@ -22,6 +22,7 @@ from closecode.config import RuntimeConfig
 from closecode.db import Database
 from closecode.policy import GovernancePolicy
 from closecode.session_manager import SessionManager
+from closecode.workflow import WorkflowEngine
 from closecode.worktree import get_workspace_diff, is_git_repo
 
 LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -59,6 +60,51 @@ class CommandCheckRequest(BaseModel):
     project_id: str
     session_id: str | None = None
     command: str = Field(min_length=1)
+
+
+class TaskCreateRequest(BaseModel):
+    project_id: str
+    title: str = Field(min_length=1, max_length=200)
+    description: str = ""
+    topology: str = Field(default="critique", pattern="^(solo|parallel|critique|lead)$")
+    isolation_mode: str = Field(default="worktree", pattern="^(worktree|shared)$")
+    assigned_agent_id: str | None = None
+    max_rounds: int = Field(default=3, ge=1, le=10)
+    budget_turns: int = Field(default=20, ge=1, le=200)
+    depends_on: list[str] = Field(default_factory=list)
+
+
+class TaskClaimRequest(BaseModel):
+    agent_id: str = Field(min_length=1)
+
+
+class TaskRequestCritique(BaseModel):
+    from_agent: str = Field(min_length=1)
+    reviewer_role: str = Field(min_length=1)
+    summary: str = Field(min_length=1)
+
+
+class TaskSubmitCritique(BaseModel):
+    reviewer_agent: str = Field(min_length=1)
+    verdict: str = Field(pattern="^(approve|request_changes)$")
+    comments: str = Field(min_length=1)
+    require_human_merge: bool = False
+
+
+class MessageCreateRequest(BaseModel):
+    project_id: str
+    from_agent: str = Field(min_length=1)
+    body: str = Field(min_length=1)
+    task_id: str | None = None
+    to_agent: str | None = None
+    kind: str = "note"
+
+
+class HeartbeatTriggerRequest(BaseModel):
+    project_id: str
+    agent_role: str = Field(min_length=1)
+    task_id: str | None = None
+    session_id: str | None = None
 
 
 def _extract_hostname(host_header: str) -> str:
@@ -102,6 +148,7 @@ def create_app(
     custom_adapters = config.data_dir / "adapters.yaml"
     adapter_registry = registry or AdapterRegistry(custom_file=custom_adapters if custom_adapters.exists() else None)
     manager = session_manager or SessionManager(db=database, registry=adapter_registry)
+    workflow = WorkflowEngine(db=database, event_sink=manager.emit_event)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -118,6 +165,7 @@ def create_app(
     app.state.db = database
     app.state.registry = adapter_registry
     app.state.manager = manager
+    app.state.workflow = workflow
 
     @app.middleware("http")
     async def loopback_guard(request: Request, call_next: Any) -> Any:
@@ -191,6 +239,9 @@ def create_app(
 
     @app.post("/api/sessions", dependencies=[Depends(require_bearer)], status_code=status.HTTP_201_CREATED)
     def spawn_session(body: SessionSpawnRequest) -> dict[str, Any]:
+        allowed, reason = workflow.can_schedule(body.adapter)
+        if not allowed:
+            raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=reason)
         try:
             return manager.spawn_session(
                 project_id=body.project_id,
@@ -242,6 +293,15 @@ def create_app(
         if body.send_pty_confirm and updated["session_id"]:
             with contextlib.suppress(KeyError):
                 manager.send_input(updated["session_id"], "y\r\n" if body.decision == "approved" else "n\r\n")
+        if updated["action_type"] in ("merge_task", "critique_escalation"):
+            task_id = updated["payload"].get("task_id")
+            if isinstance(task_id, str):
+                if body.decision == "approved":
+                    database.update_task(task_id, status="done")
+                    database.unlock_ready_dependents(task_id)
+                else:
+                    database.update_task(task_id, status="ready")
+                manager.emit_event({"type": "task_updated", "task": database.get_task(task_id)})
         database.append_audit(
             actor="user",
             event_type="approval_decided",
@@ -278,6 +338,122 @@ def create_app(
     @app.get("/api/audit", dependencies=[Depends(require_bearer)])
     def list_audit(project_id: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
         return database.list_audit(project_id=project_id, limit=min(max(limit, 1), 500))
+
+    # --- Milestone 2: Kanban/DAG Tasks, Critique Bus, Heartbeats ---
+
+    @app.get("/api/tasks", dependencies=[Depends(require_bearer)])
+    def list_tasks(project_id: str | None = None, status_filter: str | None = None) -> list[dict[str, Any]]:
+        return database.list_tasks(project_id=project_id, status=status_filter)
+
+    @app.post("/api/tasks", dependencies=[Depends(require_bearer)], status_code=status.HTTP_201_CREATED)
+    def create_task(body: TaskCreateRequest) -> dict[str, Any]:
+        try:
+            return workflow.create_task(
+                project_id=body.project_id,
+                title=body.title,
+                description=body.description,
+                topology=body.topology,
+                isolation_mode=body.isolation_mode,
+                assigned_agent_id=body.assigned_agent_id,
+                max_rounds=body.max_rounds,
+                budget_turns=body.budget_turns,
+                depends_on=body.depends_on,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/tasks/{task_id}/claim", dependencies=[Depends(require_bearer)])
+    def claim_task(task_id: str, body: TaskClaimRequest) -> dict[str, Any]:
+        try:
+            return workflow.claim_task(task_id=task_id, agent_id=body.agent_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/tasks/{task_id}/request-critique", dependencies=[Depends(require_bearer)])
+    def request_critique(task_id: str, body: TaskRequestCritique) -> dict[str, Any]:
+        try:
+            return workflow.request_critique(
+                task_id=task_id,
+                from_agent=body.from_agent,
+                reviewer_role=body.reviewer_role,
+                summary=body.summary,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/tasks/{task_id}/critique", dependencies=[Depends(require_bearer)])
+    def submit_critique(task_id: str, body: TaskSubmitCritique) -> dict[str, Any]:
+        try:
+            return workflow.submit_critique(
+                task_id=task_id,
+                reviewer_agent=body.reviewer_agent,
+                verdict=body.verdict,
+                comments=body.comments,
+                require_human_merge=body.require_human_merge,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/messages", dependencies=[Depends(require_bearer)])
+    def list_messages(
+        project_id: str | None = None,
+        task_id: str | None = None,
+        to_agent: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        return database.list_messages(
+            project_id=project_id,
+            task_id=task_id,
+            to_agent=to_agent,
+            limit=min(max(limit, 1), 500),
+        )
+
+    @app.post("/api/messages", dependencies=[Depends(require_bearer)], status_code=status.HTTP_201_CREATED)
+    def post_message(body: MessageCreateRequest) -> dict[str, Any]:
+        try:
+            return workflow.post_message(
+                project_id=body.project_id,
+                from_agent=body.from_agent,
+                body=body.body,
+                task_id=body.task_id,
+                to_agent=body.to_agent,
+                kind=body.kind,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/heartbeats/trigger", dependencies=[Depends(require_bearer)])
+    def trigger_heartbeat(body: HeartbeatTriggerRequest) -> dict[str, Any]:
+        try:
+            brief = workflow.build_heartbeat_brief(
+                project_id=body.project_id,
+                agent_role=body.agent_role,
+                task_id=body.task_id,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        injected = False
+        if body.session_id:
+            try:
+                manager.send_input(body.session_id, brief + "\r\n")
+                injected = True
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+        manager.emit_event(
+            {
+                "type": "heartbeat_triggered",
+                "project_id": body.project_id,
+                "agent_role": body.agent_role,
+                "injected": injected,
+            }
+        )
+        return {"brief": brief, "injected": injected}
 
     @app.websocket("/ws/events")
     async def ws_events(websocket: WebSocket) -> None:
