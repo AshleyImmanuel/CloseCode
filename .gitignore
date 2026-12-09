@@ -1,0 +1,28 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# CloseCode runtime & local state
+.closecode/
+.wake/
+*.db
+*.db-wal
+*.db-shm
+
+# Secrets & env
+.env
+.env.*
+
+# Node / Web build
+web/node_modules/
+web/dist/
+src/closecode/web_dist/
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+.vscode/

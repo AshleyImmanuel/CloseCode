@@ -1,0 +1,39 @@
+[project]
+name = "closecode"
+version = "0.1.0"
+description = "Local-first open-source Agentic Workflow ERP for CLI coding agents"
+readme = "README.md"
+requires-python = ">=3.13"
+license = { text = "MIT" }
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "pyyaml>=6.0.2",
+    "pywinpty>=2.0.14",
+    "textual>=0.86.0",
+    "typer>=0.13.0",
+    "httpx>=0.27.2",
+    "websockets>=13.1",
+]
+
+[project.scripts]
+closecode = "closecode.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/closecode"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
